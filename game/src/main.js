@@ -1,205 +1,202 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s
-// steps (several in a slow frame, none in a fast one), and the renderer paints what is
-// there. The game moves between four screens: title, play, paused and full-time.
-// Juice (game-feel) rides on top: event hooks fire a tier bundle, hit-stop scales the
-// time the world sees, and the shake/flash decay in real time so a freeze never
-// leaves the camera off-centre.
+// Boot + game loop for Azure Cup.
 //
-// ?seed=N fixes the match. ?shot=start|play|goal|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { RECORD_KEY, SETTINGS_KEY, STEP, TEAMS } from './config.js';
+// Two ways in: a normal visit runs the interactive match (title screen with
+// a demo game idling behind it, ENTER to kick off), while ?shot=<scene>
+// stages one deterministic frame for the screenshots and draws it once.
+//
+// The loop is a fixed-step accumulator (STEP = 1/60 s) on top of
+// requestAnimationFrame, so the match plays the same speed on any display.
+// Juice is visual only: a goal or a save adds trauma / particles / flash
+// through the renderer and freezes the sim for a hit-stop blink, while the
+// world itself never sees any of it.
+
+import { createWorld, EVENT_FULL, EVENT_GOAL, EVENT_HALF, EVENT_KICKOFF, EVENT_SAVE, EVENT_SHOT, EVENT_TACKLE } from './world.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_FULL, EVENT_GOAL, EVENT_HALF, EVENT_SAVE, EVENT_SHOT, EVENT_TACKLE } from './world.js';
-import { ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, ACTION_REDUCE_FLASH, ACTION_REDUCE_SHAKE, createInput } from './input.js';
+import { JUICE, RECORD_KEY, SETTINGS_KEY, STEP, TEAMS } from './config.js';
+import { createRenderer } from './render.js';
+import { createInput } from './input.js';
 import { createAudio } from './audio.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { createJuice } from './juice.js';
 import { stageShot } from './shots.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
-
+const params = new URLSearchParams(location.search);
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
+const statusEl = document.getElementById('status');
 const renderer = createRenderer(canvas);
-const audio = createAudio();
 
-function readRecord() {
+function loadJSON(key, fallback) {
   try {
-    return JSON.parse(window.localStorage.getItem(RECORD_KEY) ?? '{"w":0,"d":0,"l":0}');
+    const raw = localStorage.getItem(key);
+    return raw ? { ...fallback, ...JSON.parse(raw) } : { ...fallback };
   } catch {
-    return { w: 0, d: 0, l: 0 };
-  }
-}
-function saveRecord(record) {
-  try {
-    window.localStorage.setItem(RECORD_KEY, JSON.stringify(record));
-  } catch {
-    // Storage can be off (private windows): the record then lasts this visit only.
+    return { ...fallback };
   }
 }
 
-function readSettings() {
+function saveJSON(key, value) {
   try {
-    const s = JSON.parse(window.localStorage.getItem(SETTINGS_KEY) ?? '{}');
-    return { reduceFlash: !!s.reduceFlash, reduceShake: !!s.reduceShake };
+    localStorage.setItem(key, JSON.stringify(value));
   } catch {
-    return { reduceFlash: false, reduceShake: false };
-  }
-}
-function saveSettings(settings) {
-  try {
-    window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-  } catch {
-    // Storage can be off: the settings then last this visit only.
+    // Private mode or no storage: the game plays on without saving.
   }
 }
 
-const settings = readSettings();
-const juice = createJuice(settings);
-
-function runShot(name) {
-  const scene = stageShot(name, world);
-  const record = readRecord();
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, { record, settings, juice });
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
+// ---- screenshot mode: one staged frame, drawn once, no loop ---------------
+if (params.has('shot')) {
+  const scene = params.get('shot') || 'play';
+  const seed = Number(params.get('seed') || 5);
+  const staged = stageShot(scene, seed);
+  renderer.resize();
+  renderer.draw(staged.world, { overlay: staged.overlay });
+} else {
+  runGame();
 }
 
 function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let record = readRecord();
-  let recorded = false;
-  let accumulator = 0;
-  let last = performance.now();
+  const settings = loadJSON(SETTINGS_KEY, { reduceShake: false, reduceFlash: false, muted: false });
+  const record = loadJSON(RECORD_KEY, { w: 0, d: 0, l: 0 });
+  const audio = createAudio();
+  audio.setMuted(settings.muted);
+  const input = createInput(canvas, () => renderer.getView());
+  input.attach();
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes.
-  function announce(message) {
-    status.textContent = message;
-  }
+  let seedCounter = (Date.now() % 2147483647) || 7;
+  let world = createWorld(createRandom(seedCounter));
+  let mode = 'title'; // title | playing | paused | fulltime
+  let hitStop = 0;
+  let lastStatus = '';
+  let acc = 0;
+  let lastNow = performance.now();
 
-  function startGame() {
-    world.reset();
-    recorded = false;
-    accumulator = 0;
-    screen = SCREEN_PLAY;
+  renderer.resize();
+  window.addEventListener('resize', () => renderer.resize());
+
+  function freshMatch() {
+    seedCounter = (seedCounter + 7919) % 2147483647;
+    world = createWorld(createRandom(seedCounter));
+    mode = 'playing';
+    hitStop = 0;
+    acc = 0;
+    input.clearPass();
     audio.unlock();
-    audio.click();
-    juice.feedback('click', 640, 360, '#ffffff');
-    announce('Kick-off. Azure FC versus Crimson FC.');
+    audio.whistle('short');
   }
 
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (!recorded) {
-      recorded = true;
-      if (world.state.result === 'win') record.w += 1;
-      else if (world.state.result === 'loss') record.l += 1;
-      else record.d += 1;
-      saveRecord(record);
-    }
-    const [a, b] = world.state.score;
-    announce(`Full-time. Azure FC ${a}, Crimson FC ${b}.`);
+  function toggleSetting(key) {
+    settings[key] = !settings[key];
+    saveJSON(SETTINGS_KEY, settings);
+    if (key === 'muted') audio.setMuted(settings.muted);
   }
 
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_MUTE) {
-      const muted = audio.toggleMute();
-      announce(muted ? 'Sound off.' : 'Sound on.');
-    }
-    if (actions & ACTION_REDUCE_FLASH) {
-      settings.reduceFlash = !settings.reduceFlash;
-      saveSettings(settings);
-      announce(settings.reduceFlash ? 'Reduced flashing on.' : 'Reduced flashing off.');
-    }
-    if (actions & ACTION_REDUCE_SHAKE) {
-      settings.reduceShake = !settings.reduceShake;
-      saveSettings(settings);
-      announce(settings.reduceShake ? 'Reduced screen shake on.' : 'Reduced screen shake off.');
-    }
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
+  function announceStatus() {
+    const s = world.state;
+    const text = `${TEAMS[0].name} ${s.score[0]}, ${TEAMS[1].name} ${s.score[1]}, `
+      + `minute ${world.minute()}, ${s.phase}`
+      + (s.result ? `, result ${s.result}` : '');
+    if (text !== lastStatus) {
+      lastStatus = text;
+      statusEl.textContent = text;
     }
   }
 
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, null, true);
-      return;
-    }
-    if (screen !== SCREEN_PLAY) return;
-    const events = world.step(STEP, () => input.frame(), false);
-    const ball = world.state.ball;
+  function handleEvents(events) {
+    const s = world.state;
     if (events & EVENT_SHOT) {
       audio.kick();
-      juice.feedback('shot', ball.x, ball.y, '#ffffff');
-      juice.pulse(ball, 1.35, 0.7);
+      renderer.addTrauma(JUICE.shot.trauma);
+      renderer.burst(s.ball.x, s.ball.y, JUICE.shot.particles, ['#ffffff', '#e8d44d']);
     }
     if (events & EVENT_TACKLE) {
-      audio.kick();
-      const tackler = world.state.activePlayer;
-      juice.feedback('tackle', ball.x, ball.y, '#e8d44d');
-      if (tackler) juice.pulse(tackler, 0.85, 1.18);
+      audio.thud();
+      renderer.addTrauma(JUICE.tackle.trauma);
+      renderer.burst(s.ball.x, s.ball.y, JUICE.tackle.particles, ['#ffffff', '#b9cbbd']);
     }
     if (events & EVENT_SAVE) {
-      audio.cheer();
-      juice.feedback('save', ball.x, ball.y, '#7fb3e0');
-      juice.pulse(ball, 0.7, 1.3);
+      audio.thud();
+      renderer.addTrauma(JUICE.save.trauma);
+      renderer.setFlash(JUICE.save.flash);
+      renderer.burst(s.ball.x, s.ball.y, JUICE.save.particles, ['#ffffff', '#f2c94c']);
+      hitStop = Math.max(hitStop, JUICE.save.stop);
     }
     if (events & EVENT_GOAL) {
+      const team = TEAMS[s.goalBanner ? s.goalBanner.team : 0];
       audio.cheer();
-      audio.whistle(false);
-      const team = TEAMS[world.state.goalBanner ? world.state.goalBanner.team : 0];
-      juice.feedback('goal', ball.x, ball.y, team.colour);
-      juice.pulse(ball, 1.4, 0.6);
-      announce(`Goal! ${world.state.score[0]}-${world.state.score[1]}.`);
+      audio.whistle('short');
+      renderer.addTrauma(JUICE.goal.trauma);
+      renderer.setFlash(JUICE.goal.flash);
+      renderer.burst(s.ball.x, s.ball.y, JUICE.goal.particles, [team.colour, '#f2c94c', '#ffffff']);
+      hitStop = Math.max(hitStop, JUICE.goal.stop);
+    }
+    if (events & EVENT_KICKOFF) {
+      renderer.addTrauma(JUICE.kickoff.trauma);
     }
     if (events & EVENT_HALF) {
-      audio.whistle(true);
-      announce('Half-time.');
+      audio.whistle('double');
     }
     if (events & EVENT_FULL) {
-      audio.whistle(true);
-      endGame();
+      audio.whistle('long');
+      if (s.result === 'win') record.w += 1;
+      else if (s.result === 'loss') record.l += 1;
+      else record.d += 1;
+      saveJSON(RECORD_KEY, record);
+      mode = 'fulltime';
     }
   }
 
   function frame(now) {
-    requestAnimationFrame(frame);
-    const dtReal = Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    // Hit-stop scales the time the world sees; juice decays in real time.
-    const dtScaled = dtReal * juice.timeScale;
-    accumulator += dtScaled;
-    while (accumulator >= STEP) {
-      accumulator -= STEP;
-      step();
+    const dt = Math.min(0.1, Math.max(0, (now - lastNow) / 1000));
+    lastNow = now;
+
+    // Menu keys work in every mode.
+    if (input.consume('KeyM')) toggleSetting('muted');
+    if (input.consume('KeyF')) toggleSetting('reduceShake');
+    if (input.consume('KeyR')) toggleSetting('reduceFlash');
+    if (mode === 'title' && (input.consume('Enter') || input.consumeClick())) {
+      freshMatch();
+    } else if (mode === 'fulltime' && (input.consume('Enter') || input.consumeClick())) {
+      freshMatch();
+    } else if (mode === 'playing' && input.consume('KeyP')) {
+      mode = 'paused';
+    } else if (mode === 'paused' && input.consume('KeyP')) {
+      mode = 'playing';
+      lastNow = performance.now();
     }
-    juice.update(dtReal, dtScaled);
-    const mouse = screen === SCREEN_PLAY ? input.mouse : { x: 640, y: 360 };
-    renderer.draw(world.state, screen, { record, settings, juice, mouse });
+
+    if (mode === 'title') {
+      // The match idles behind the menu in full autopilot; restart it if
+      // it ever runs out while nobody is watching.
+      acc += dt;
+      let events = 0;
+      while (acc >= STEP) {
+        events |= world.step(STEP, null, true);
+        acc -= STEP;
+      }
+      if (world.state.phase === 'fulltime') {
+        seedCounter = (seedCounter + 104729) % 2147483647;
+        world = createWorld(createRandom(seedCounter));
+      }
+      void events;
+    } else if (mode === 'playing') {
+      if (hitStop > 0) {
+        hitStop -= dt;
+      } else {
+        acc += dt;
+        let events = 0;
+        let guard = 0;
+        while (acc >= STEP && guard < 8) {
+          events |= world.step(STEP, (active) => input.poll(), false);
+          acc -= STEP;
+          guard += 1;
+        }
+        if (events) handleEvents(events);
+      }
+    }
+
+    renderer.update(dt);
+    const overlay = mode === 'title' ? 'title' : mode === 'paused' ? 'pause' : mode === 'fulltime' ? 'fulltime' : null;
+    renderer.draw(world, { overlay, record, settings });
+    announceStatus();
+    requestAnimationFrame(frame);
   }
+
   requestAnimationFrame(frame);
 }
-
-if (shot) runShot(shot);
-else runGame();

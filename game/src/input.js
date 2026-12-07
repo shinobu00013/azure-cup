@@ -1,91 +1,162 @@
-// Keyboard + mouse, read fresh every frame. One-shot actions (shoot, pass, tackle,
-// switch) are taken once by the loop and cleared, so holding a key never repeats them.
-import { FIELD } from './config.js';
+// Keyboard, mouse and touch controls for Azure Cup.
+//
+// The game loop asks for one control sample per simulation step, so this
+// module hands out a fresh plain object shaped exactly like the one the
+// world step consumes: { mx, my, sprint, shoot, pass, switch, tackle }.
+// Movement keys are held state; shooting, passing and switching are edges
+// (a click queues one pass, a key press queues one switch), so holding a
+// key never repeats an action the world should only do once.
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_MUTE = 4;
-export const ACTION_REDUCE_FLASH = 8;
-export const ACTION_REDUCE_SHAKE = 16;
+const MOVE_KEYS = {
+  KeyW: [0, -1],
+  ArrowUp: [0, -1],
+  KeyS: [0, 1],
+  ArrowDown: [0, 1],
+  KeyA: [-1, 0],
+  ArrowLeft: [-1, 0],
+  KeyD: [1, 0],
+  ArrowRight: [1, 0],
+};
 
-export function createInput(canvas) {
-  const keys = new Set();
-  let actions = 0;
-  let passTarget = null;
-  let mouse = { x: FIELD.width / 2, y: FIELD.height / 2 };
+/** @param {HTMLCanvasElement} canvas @param {() => { scale: number, ox: number, oy: number }} getView */
+export function createInput(canvas, getView) {
+  const held = new Set(); // codes currently down (movement + sprint + shoot)
+  const edges = new Set(); // codes pressed since last consume()
+  let queuedPass = null; // { x, y } in world coordinates, fired once
+  let clicked = false; // a mouse/touch press since last consumeClick()
+  let moveTarget = null; // { x, y } world point the player walks toward (touch drag)
 
-  function logicalPos(event) {
+  function toWorld(clientX, clientY) {
     const rect = canvas.getBoundingClientRect();
+    const view = getView();
     return {
-      x: ((event.clientX - rect.left) / rect.width) * FIELD.width,
-      y: ((event.clientY - rect.top) / rect.height) * FIELD.height,
+      x: (clientX - rect.left - view.ox) / view.scale,
+      y: (clientY - rect.top - view.oy) / view.scale,
     };
   }
 
-  window.addEventListener('keydown', (event) => {
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(event.key)) event.preventDefault();
-    if (event.repeat) return;
-    keys.add(event.key.toLowerCase());
-    if (event.key === 'Enter' || event.key === ' ') actions |= ACTION_CONFIRM;
-    if (event.key === 'p' || event.key === 'P' || event.key === 'Escape') actions |= ACTION_PAUSE;
-    if (event.key === 'm' || event.key === 'M') actions |= ACTION_MUTE;
-    // Accessibility toggles: F reduces flashing, R reduces screen shake.
-    if (event.key === 'f' || event.key === 'F') actions |= ACTION_REDUCE_FLASH;
-    if (event.key === 'r' || event.key === 'R') actions |= ACTION_REDUCE_SHAKE;
-  });
-  window.addEventListener('keyup', (event) => {
-    keys.delete(event.key.toLowerCase());
-  });
-  canvas.addEventListener('mousemove', (event) => {
-    mouse = logicalPos(event);
-  });
-  canvas.addEventListener('mousedown', (event) => {
-    mouse = logicalPos(event);
-    passTarget = { x: mouse.x, y: mouse.y };
-  });
-  window.addEventListener('blur', () => keys.clear());
-
-  function direction() {
-    let mx = 0;
-    let my = 0;
-    if (keys.has('a') || keys.has('arrowleft')) mx -= 1;
-    if (keys.has('d') || keys.has('arrowright')) mx += 1;
-    if (keys.has('w') || keys.has('arrowup')) my -= 1;
-    if (keys.has('s') || keys.has('arrowdown')) my += 1;
-    if (mx !== 0 && my !== 0) {
-      mx *= Math.SQRT1_2;
-      my *= Math.SQRT1_2;
+  function onKeyDown(event) {
+    if (event.code === 'Tab') event.preventDefault();
+    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.code)) {
+      event.preventDefault();
     }
-    return { mx, my };
+    if (event.repeat) return;
+    held.add(event.code);
+    edges.add(event.code);
   }
 
-  return {
-    /** The pointer in logical pitch coordinates, live from the last mouse event. */
-    get mouse() {
-      return mouse;
-    },
-    /** One frame of movement + one-shot actions; clears the one-shots. */
-    frame() {
-      const { mx, my } = direction();
-      const out = {
-        mx,
-        my,
-        sprint: keys.has('shift'),
-        shoot: keys.has(' '),
-        pass: passTarget,
-        switch: keys.has('q') || keys.has('tab'),
-        mouse,
-      };
-      if (keys.has(' ')) keys.delete(' ');
-      if (keys.has('q')) keys.delete('q');
-      if (keys.has('tab')) keys.delete('tab');
-      passTarget = null;
-      return out;
-    },
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
-    },
-  };
+  function onKeyUp(event) {
+    held.delete(event.code);
+  }
+
+  function onBlur() {
+    held.clear();
+  }
+
+  function onPointerDown(event) {
+    const point = toWorld(event.clientX, event.clientY);
+    queuedPass = point;
+    clicked = true;
+    moveTarget = null;
+  }
+
+  let touchStart = null;
+  function onTouchStart(event) {
+    event.preventDefault();
+    const t = event.changedTouches[0];
+    touchStart = { x: t.clientX, y: t.clientY, at: performance.now() };
+    clicked = true;
+  }
+  function onTouchMove(event) {
+    event.preventDefault();
+    const t = event.changedTouches[0];
+    moveTarget = toWorld(t.clientX, t.clientY);
+  }
+  function onTouchEnd(event) {
+    event.preventDefault();
+    const t = event.changedTouches[0];
+    if (touchStart) {
+      const moved = Math.hypot(t.clientX - touchStart.x, t.clientY - touchStart.y);
+      const heldMs = performance.now() - touchStart.at;
+      if (moved < 12 && heldMs < 300) queuedPass = toWorld(t.clientX, t.clientY);
+    }
+    touchStart = null;
+    moveTarget = null;
+  }
+
+  /** The per-step sample the world consumes. Safe to call once per step. */
+  function poll() {
+    let mx = 0;
+    let my = 0;
+    for (const code of held) {
+      const dir = MOVE_KEYS[code];
+      if (dir) {
+        mx += dir[0];
+        my += dir[1];
+      }
+    }
+    if (moveTarget !== null) {
+      // Touch drag steering overrides the keys while a finger is down.
+      mx = 0;
+      my = 0;
+    } else if (mx !== 0 || my !== 0) {
+      const len = Math.hypot(mx, my);
+      mx /= len;
+      my /= len;
+    }
+    const pass = queuedPass;
+    queuedPass = null;
+    const swap = edges.has('KeyQ') || edges.has('Tab');
+    edges.delete('KeyQ');
+    edges.delete('Tab');
+    return {
+      mx,
+      my,
+      sprint: held.has('ShiftLeft') || held.has('ShiftRight'),
+      shoot: held.has('Space'),
+      pass,
+      switch: swap,
+      tackle: false,
+    };
+  }
+
+  /** True once per physical press of `code` (Enter, KeyP, KeyM, KeyF, KeyR). */
+  function consume(code) {
+    if (!edges.has(code)) return false;
+    edges.delete(code);
+    return true;
+  }
+
+  /** True once per mouse/touch press on the canvas. */
+  function consumeClick() {
+    if (!clicked) return false;
+    clicked = false;
+    return true;
+  }
+
+  function clearPass() {
+    queuedPass = null;
+  }
+
+  function attach() {
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    canvas.addEventListener('mousedown', onPointerDown);
+    canvas.addEventListener('touchstart', onTouchStart, { passive: false });
+    canvas.addEventListener('touchmove', onTouchMove, { passive: false });
+    canvas.addEventListener('touchend', onTouchEnd, { passive: false });
+  }
+
+  function detach() {
+    window.removeEventListener('keydown', onKeyDown);
+    window.removeEventListener('keyup', onKeyUp);
+    window.removeEventListener('blur', onBlur);
+    canvas.removeEventListener('mousedown', onPointerDown);
+    canvas.removeEventListener('touchstart', onTouchStart);
+    canvas.removeEventListener('touchmove', onTouchMove);
+    canvas.removeEventListener('touchend', onTouchEnd);
+  }
+
+  return { poll, consume, consumeClick, clearPass, attach, detach };
 }

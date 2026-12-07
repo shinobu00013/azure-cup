@@ -1,129 +1,74 @@
-// The screenshot scenes behind ?shot=start|play|goal|end. Each one plays the real rules
-// forward from a fresh world for a fixed number of steps, steered by a simple autopilot
-// (chase the ball, shoot in range, pass when pressed), so the frame is what a real game
-// looks like and the same seed always gives the same frame.
-import { EVENT_FULL, EVENT_GOAL } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { TEAMS } from './config.js';
+// Staged screenshots: drive a fresh seeded match in demo (full autopilot)
+// and freeze it at the exact moment a scene needs. The world itself is
+// deterministic for a given seed, so seed 5 always walks the same path —
+// the scenes below only decide WHERE on that path to stop.
+//
+// Scenes (demo autopilot, seed 5: full-time Azure 3 — 2 Crimson):
+//   start — two seconds of demo play behind the title card
+//   play  — open play once at least two goals are on the board
+//   goal  — an Azure goal, frozen mid-celebration with the banner up
+//   end   — the full-time whistle
 
-const START_SECONDS = 1.5;
-const PLAY_SECONDS = 26;
-const GOAL_LIMIT_SECONDS = 100;
-const SAMPLE = 1 / 60;
+import { createWorld } from './world.js';
+import { STEP } from './config.js';
+import { createRandom } from './random.js';
 
-function dist(ax, ay, bx, by) {
-  return Math.hypot(ax - bx, ay - by);
-}
+const MAX_STEPS = 60 * 180; // 180 simulated seconds: the 120 s match plus goal celebrations (2.8 s each) and half-time
 
-/** What the autopilot would press this step, for the active player it is given. */
-export function autopilot(world, active) {
-  const s = world.state;
-  const ball = s.ball;
-  const input = { mx: 0, my: 0, sprint: false, shoot: false, pass: null, switch: false };
-  if (!active) return input;
-  // Attack direction swaps at half-time: always aim at the goal this team attacks now.
-  const oppGoalX = TEAMS[active.team].attack === 1 ? 1220 : 60;
-  if (ball.owner === active) {
-    const dGoal = dist(active.x, active.y, oppGoalX, 360);
-    if (dGoal < 280) {
-      input.shoot = true;
-      return input;
-    }
-    let tx = oppGoalX;
-    let ty = 360;
-    let presser = null;
-    let pressD = Infinity;
-    for (const o of s.players) {
-      if (o.team === active.team) continue;
-      const d = dist(o.x, o.y, active.x, active.y);
-      if (d < pressD) {
-        pressD = d;
-        presser = o;
-      }
-    }
-    if (presser && pressD < 80 && active.passCd <= 0) {
-      // Pass to the most open teammate, like the AI does — not just the nearest.
-      let mate = null;
-      let mateScore = -Infinity;
-      for (const m of s.players) {
-        if (m.team !== active.team || m === active || m.role === 'GK') continue;
-        const forward = (m.x - active.x) * TEAMS[active.team].attack;
-        let nearestOpp = Infinity;
-        for (const o of s.players) {
-          if (o.team === active.team) continue;
-          nearestOpp = Math.min(nearestOpp, dist(o.x, o.y, m.x, m.y));
-        }
-        const score = forward * 0.8 + nearestOpp;
-        if (score > mateScore) {
-          mateScore = score;
-          mate = m;
-        }
-      }
-      if (mate) {
-        input.pass = { x: mate.x, y: mate.y };
-        return input;
-      }
-    }
-    if (presser && pressD < 90) ty = presser.y > active.y ? 270 : 450;
-    const dx = tx - active.x;
-    const dy = ty - active.y;
-    const d = Math.hypot(dx, dy) || 1;
-    input.mx = dx / d;
-    input.my = dy / d;
-    input.sprint = d > 200;
-    return input;
+function runDemo(world, until, maxSteps = MAX_STEPS) {
+  let steps = 0;
+  while (steps < maxSteps) {
+    world.step(STEP, null, true);
+    steps += 1;
+    if (until(world.state)) return true;
   }
-  const dx = ball.x + ball.vx * 0.2 - active.x;
-  const dy = ball.y + ball.vy * 0.2 - active.y;
-  const d = Math.hypot(dx, dy) || 1;
-  input.mx = dx / d;
-  input.my = dy / d;
-  input.sprint = d > 220;
-  // Defending: tackle the carrier when close enough (SPACE tackles when we
-  // don't own the ball, shoots when we do).
-  if (ball.owner && ball.owner.team !== active.team && d < 44 && active.tackleCd <= 0) {
-    input.shoot = true;
-  }
-  return input;
+  return false;
 }
 
 /**
- * Set `world` to the named scene and return the screen to draw over it.
- * start: the title over a kickoff about to happen.
- * play: mid-match, ball live, clock running.
- * goal: frozen just after a goal, the GOAL! banner up.
- * end: the full-time screen after a whole match.
+ * @param {'start'|'play'|'goal'|'end'} scene
+ * @param {number} seed
+ * @returns {{ world: object, overlay: 'title'|'fulltime'|null }}
  */
-export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'goal' && name !== 'end') {
-    for (let i = 0; i < START_SECONDS / SAMPLE; i += 1) world.step(SAMPLE, null, true);
-    return { screen: SCREEN_TITLE };
+export function stageShot(scene, seed = 5) {
+  const world = createWorld(createRandom(seed));
+  const s = world.state;
+
+  if (scene === 'start') {
+    runDemo(world, () => false, 120); // two seconds of motion, then stop
+    return { world, overlay: 'title' };
   }
-  if (name === 'play') {
-    for (let i = 0; i < PLAY_SECONDS / SAMPLE; i += 1) world.step(SAMPLE, (a) => autopilot(world, a), false);
-    // If the frame landed mid-celebration, let it finish so the shot shows live play.
-    for (let i = 0; world.state.phase === 'goal' && i < 3 / SAMPLE; i += 1) {
-      world.step(SAMPLE, null, true);
-    }
-    return { screen: SCREEN_PLAY };
-  }
-  if (name === 'goal') {
-    for (let i = 0; i < GOAL_LIMIT_SECONDS / SAMPLE; i += 1) {
-      const events = world.step(SAMPLE, (a) => autopilot(world, a), false);
-      if (events & EVENT_GOAL) {
-        // Let the celebration frame settle: ball in the net, banner up.
-        for (let j = 0; j < 0.6 / SAMPLE; j += 1) world.step(SAMPLE, null, true);
-        return { screen: SCREEN_PLAY };
+
+  if (scene === 'play') {
+    // Open play once the match is underway and goals are on the board,
+    // then let the move breathe for three more seconds so the frame is
+    // mid-action, not a kickoff freeze.
+    let settled = 0;
+    runDemo(world, () => {
+      const total = s.score[0] + s.score[1];
+      if (total >= 2 && s.phase === 'play' && s.clock > 15) {
+        settled += 1;
+        return settled >= 180;
       }
-      if (events & EVENT_FULL) break;
+      settled = 0;
+      return false;
+    });
+    return { world, overlay: null };
+  }
+
+  if (scene === 'goal') {
+    // Freeze on the first frame of an Azure celebration: banner up, ball
+    // in the net. If Azure never scores on this seed, take any goal.
+    const found = runDemo(world, () => s.phase === 'goal' && s.goalBanner && s.goalBanner.team === 0);
+    if (!found) {
+      const retry = createWorld(createRandom(seed));
+      runDemo(retry, () => retry.state.phase === 'goal' && !!retry.state.goalBanner);
+      return { world: retry, overlay: null };
     }
-    // No goal in the window: fall back to a play frame rather than a blank one.
-    return { screen: SCREEN_PLAY };
+    return { world, overlay: null };
   }
-  // end: a whole match, autopilot on both sides.
-  for (let i = 0; i < 400 / SAMPLE; i += 1) {
-    if (world.step(SAMPLE, (a) => autopilot(world, a), false) & EVENT_FULL) break;
-  }
-  return { screen: SCREEN_OVER };
+
+  // end: run the whole match out.
+  runDemo(world, () => s.phase === 'fulltime');
+  return { world, overlay: 'fulltime' };
 }
