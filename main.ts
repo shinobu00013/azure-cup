@@ -2,11 +2,12 @@
 // game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
 // modules, no library and no network request), and the program hands it in. It copies game/ and
 // screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
+// judge reads, with the vendored make.fun library. Azure Cup, a 5-a-side soccer game: Azure FC vs
+// Crimson FC, two 45-minute halves in two real-time minutes, kickoff, live play, goals, half-time
+// side swap, full-time with stats and a win/draw/loss record, AI pressing, tackling and passing,
+// keepers that track, rush and dive, stamina, and juice (GOAL! banner, screen shake, hit-stop,
+// particles) with reduce-shake / reduce-flash toggles. Screenshots in screenshots/ (the first by
+// name is the cover) — the first is live play — and run it.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
@@ -21,6 +22,17 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+// Azure Cup — entry startup: announce the game and stamp the run, so a local run's
+// log names what was handed in (added by the entry author, not the kit).
+const azureCupStartedAt = new Date().toISOString();
+console.log(`[azure-cup] handing in Azure Cup 5-a-side soccer — run started ${azureCupStartedAt}`);
+
+// Azure Cup — refuse early with a clear error if the page the browser opens is missing.
+const azureCupIndex = join(here, 'game', 'index.html');
+if (!existsSync(azureCupIndex)) {
+  throw new Error('[azure-cup] game/index.html is missing — the entry cannot be handed in without its page');
+}
 
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
@@ -49,6 +61,13 @@ try {
   // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
   console.error(refusalReport(out, 'game', caps, err));
   process.exitCode = 1;
+}
+
+// Azure Cup — run summary: how big the dossier is, so a local run's log confirms the hand-in.
+const azureCupDossierPath = join(out, 'dossier.json');
+if (existsSync(azureCupDossierPath)) {
+  const azureCupDossierBytes = lstatSync(azureCupDossierPath).size;
+  console.log(`[azure-cup] dossier.json written (${azureCupDossierBytes.toLocaleString('en-US')} bytes) — entry handed in`);
 }
 
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
